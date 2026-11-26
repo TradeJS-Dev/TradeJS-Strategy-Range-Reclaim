@@ -1,6 +1,6 @@
 {
   "name": "@tradejs/strategy-range-reclaim",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Looks for price to return inside a higher-timeframe candle after a failed breakout.",
   "keywords": [
     "ai",
