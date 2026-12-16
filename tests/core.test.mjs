@@ -344,3 +344,26 @@ test("strict source-age expiry restores pending core and spends range without en
   assert.equal(d.code, "RANGE_RECLAIM_SOURCE_EXPIRED");
   assert.equal((await r.next(long(7))).code, "RANGE_RECLAIM_RANGE_SPENT");
 });
+
+test("the controller checkpoint stays authoritative across rejection, restore and gaps", async () => {
+  const h = await harness();
+  await h.next(long(4, { close: 99 }));
+  const saved = h.snapshot();
+  const incompatible = await harness({ RANGE_RECLAIM_WAIT_BARS: 2 }, [], saved);
+  await assert.rejects(
+    incompatible.next(long(5)),
+    /Incompatible RangeReclaim snapshot/,
+  );
+  assert.deepEqual(incompatible.snapshot(), saved);
+
+  const resumed = await harness({}, [], saved);
+  await assert.rejects(
+    resumed.next(bar(5, { high: 1 })),
+    /Invalid closed execution candle/,
+  );
+  assert.deepEqual(resumed.snapshot(), saved);
+  assert.deepEqual(await resumed.next(long(6)), await h.next(long(6)));
+  assert.deepEqual(resumed.snapshot(), h.snapshot());
+  assert.equal(resumed.snapshot().RangeReclaim.engine.pending, null);
+  assert.equal(resumed.snapshot().RangeReclaim.engine.atrCount, 1);
+});

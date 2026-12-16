@@ -37,43 +37,35 @@ export interface EngineState {
   result: { signal: ReclaimSignal | null; reason: string };
 }
 
-/** Candle timestamps are UTC bar OPEN times. Inputs must be closed execution bars. */
-export function createRangeReclaimEngine({
-  config,
-  initialCandles = [],
-  state,
-}: {
-  config: RangeReclaimConfig;
-  initialCandles?: readonly Candle[];
-  state?: EngineState;
-}) {
-  const c = parseConfig(config);
+// The controller owns the checkpoint. Only the validated settings are shared
+// across bars, so replacing a checkpoint immediately changes the next step.
+export function prepareRangeReclaim(c: RangeReclaimConfig) {
   const configKey = JSON.stringify(c);
-  if (state && (state.version !== 1 || state.configKey !== configKey))
-    throw new Error("Incompatible RangeReclaim snapshot");
-  let s: EngineState = state
-    ? structuredClone(state)
-    : {
-        version: 1,
-        configKey,
-        lastTimestamp: null,
-        previousClose: null,
-        atr: 0,
-        atrCount: 0,
-        bucket: null,
-        range: null,
-        pending: null,
-        spent: false,
-        result: { signal: null, reason: "WARMUP" },
-      };
+  function validate(state: EngineState) {
+    if (state.version !== 1 || state.configKey !== configKey)
+      throw new Error("Incompatible RangeReclaim snapshot");
+  }
+  const empty = (): EngineState => ({
+    version: 1,
+    configKey,
+    lastTimestamp: null,
+    previousClose: null,
+    atr: 0,
+    atrCount: 0,
+    bucket: null,
+    range: null,
+    pending: null,
+    spent: false,
+    result: { signal: null, reason: "WARMUP" },
+  });
   const step = Number(c.INTERVAL) * 60_000;
   const higher = Number(c.RANGE_RECLAIM_RANGE_INTERVAL) * 60_000;
-  const cancel = (reason: string) => {
+  const cancel = (s: EngineState, reason: string) => {
     s.pending = null;
     s.spent = true;
     s.result = { signal: null, reason };
   };
-  const next = (bar: Candle): EngineState["result"] => {
+  const advance = (s: EngineState, bar: Candle): void => {
     if (
       !Number.isSafeInteger(bar.timestamp) ||
       bar.timestamp < 0 ||
@@ -87,7 +79,7 @@ export function createRangeReclaimEngine({
       throw new Error("Invalid closed execution candle");
     if (s.lastTimestamp !== null && bar.timestamp < s.lastTimestamp)
       throw new Error("Out-of-order candle");
-    if (bar.timestamp === s.lastTimestamp) return structuredClone(s.result);
+    if (bar.timestamp === s.lastTimestamp) return;
     if (s.lastTimestamp !== null && bar.timestamp !== s.lastTimestamp + step) {
       s.bucket = null;
       s.range = null;
@@ -141,39 +133,39 @@ export function createRangeReclaimEngine({
     const r = s.range;
     if (!r || s.atrCount < c.RANGE_RECLAIM_ATR_LENGTH || s.atr <= 0) {
       s.result.reason = "WARMUP";
-      return structuredClone(s.result);
+      return;
     }
     if (s.spent) {
       s.result.reason = "RANGE_SPENT";
-      return structuredClone(s.result);
+      return;
     }
     if (
       c.RANGE_RECLAIM_MAX_SOURCE_AGE_BARS > 0 &&
       bar.timestamp >= r.end + c.RANGE_RECLAIM_MAX_SOURCE_AGE_BARS * step
     ) {
-      cancel("SOURCE_EXPIRED");
-      return structuredClone(s.result);
+      cancel(s, "SOURCE_EXPIRED");
+      return;
     }
     const below = bar.low < r.low,
       above = bar.high > r.high;
     if (below && above) {
-      cancel("AMBIGUOUS_BOTH_BOUNDARIES");
-      return structuredClone(s.result);
+      cancel(s, "AMBIGUOUS_BOTH_BOUNDARIES");
+      return;
     }
     if (
       s.pending &&
       bar.timestamp > s.pending.timestamp + c.RANGE_RECLAIM_WAIT_BARS * step
     ) {
-      cancel("EXPIRED");
-      return structuredClone(s.result);
+      cancel(s, "EXPIRED");
+      return;
     }
     if (
       s.pending &&
       ((s.pending.direction === "LONG" && above) ||
         (s.pending.direction === "SHORT" && below))
     ) {
-      cancel("OPPOSITE_BOUNDARY");
-      return structuredClone(s.result);
+      cancel(s, "OPPOSITE_BOUNDARY");
+      return;
     }
     if (!s.pending && (below || above)) {
       s.pending = {
@@ -184,7 +176,7 @@ export function createRangeReclaimEngine({
       };
     }
     const p = s.pending;
-    if (!p) return structuredClone(s.result);
+    if (!p) return;
     const extreme =
       p.direction === "LONG"
         ? Math.min(p.extreme, bar.low)
@@ -196,7 +188,7 @@ export function createRangeReclaimEngine({
     const depth =
       p.direction === "LONG" ? r.low - p.extreme : p.extreme - r.high;
     if (depth > (r.high - r.low) * c.RANGE_RECLAIM_MAX_DEPTH_RATIO)
-      cancel("TOO_DEEP");
+      cancel(s, "TOO_DEEP");
     else if (bar.close > r.low && bar.close < r.high) {
       s.result = {
         signal: {
@@ -211,12 +203,49 @@ export function createRangeReclaimEngine({
       s.spent = true;
       s.pending = null;
     } else if (bar.timestamp >= p.timestamp + c.RANGE_RECLAIM_WAIT_BARS * step)
-      cancel("EXPIRED");
+      cancel(s, "EXPIRED");
     else s.result.reason = "WAIT_RECLAIM";
-    return structuredClone(s.result);
   };
+
+  const seed = (candles: readonly Candle[]) => {
+    const state = empty();
+    for (const bar of candles) advance(state, bar);
+    return state;
+  };
+  function nextCheckpoint(previous: EngineState, candle: Candle): EngineState {
+    validate(previous);
+    // Only the open bucket and a pending sweep are mutated by the transition.
+    const engine = {
+      ...previous,
+      bucket: previous.bucket && { ...previous.bucket },
+      pending: previous.pending && { ...previous.pending },
+    };
+    advance(engine, candle);
+    return engine;
+  }
+  return { configKey, seed, advance, nextCheckpoint, validate };
+}
+
+/** Candle timestamps are UTC bar OPEN times. Inputs must be closed execution bars. */
+export function createRangeReclaimEngine({
+  config,
+  initialCandles = [],
+  state,
+}: {
+  config: RangeReclaimConfig;
+  initialCandles?: readonly Candle[];
+  state?: EngineState;
+}) {
+  const model = prepareRangeReclaim(parseConfig(config));
+  if (state) model.validate(state);
   if (state && initialCandles.length)
     throw new Error("Use snapshot OR initialCandles");
-  for (const candle of initialCandles) next(candle);
-  return { next, getState: () => structuredClone(s) };
+  const current = state ? structuredClone(state) : model.seed(initialCandles);
+  return {
+    next(bar: Candle) {
+      model.advance(current, bar);
+      return structuredClone(current.result);
+    },
+    getState: () => structuredClone(current),
+  };
 }

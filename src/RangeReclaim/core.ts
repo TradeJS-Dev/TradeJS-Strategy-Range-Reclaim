@@ -1,7 +1,7 @@
 import type { CreateStrategyCore } from "@tradejs/types";
 import { buildTradeEconomics } from "@tradejs/strategy-kit/risk";
 import { parseConfig, type RangeReclaimConfig } from "./config.js";
-import { createRangeReclaimEngine, type EngineState } from "./engine.js";
+import { prepareRangeReclaim, type EngineState } from "./engine.js";
 import { buildRangeReclaimFigures } from "./figures.js";
 
 interface CoreState {
@@ -14,18 +14,16 @@ export const createRangeReclaimCore: CreateStrategyCore<
   RangeReclaimConfig
 > = async ({ config, data: initialData, strategyApi }) => {
   const c = parseConfig(config);
+  const model = prepareRangeReclaim(c);
   const step = Number(c.INTERVAL) * 60_000;
   const state = strategyApi.createStateController<CoreState>(
     "RangeReclaim",
     () => ({
-      engine: createRangeReclaimEngine({
-        config: c,
-        initialCandles: initialData,
-      }).getState(),
+      engine: model.seed(initialData),
       handledTimestamp: null,
       entryTimestamp: null,
     }),
-    { configKey: JSON.stringify(c) },
+    { configKey: model.configKey },
   );
 
   return async () => {
@@ -34,10 +32,10 @@ export const createRangeReclaimCore: CreateStrategyCore<
     const s = state.get();
     if (s.handledTimestamp !== null && timestamp <= s.handledTimestamp)
       return strategyApi.skip("RANGE_RECLAIM_ALREADY_HANDLED");
-    const engine = createRangeReclaimEngine({ config: c, state: s.engine });
-    const result = engine.next(candle);
+    const engine = model.nextCheckpoint(s.engine, candle);
+    const result = engine.result;
     state.update((draft) => {
-      draft.engine = engine.getState();
+      draft.engine = engine;
       draft.handledTimestamp = timestamp;
     });
     const position = await strategyApi.getCurrentPosition();
@@ -65,7 +63,7 @@ export const createRangeReclaimCore: CreateStrategyCore<
     state.update((draft) => {
       draft.entryTimestamp = null;
     });
-    const signal = result.signal;
+    const signal = result.signal && structuredClone(result.signal);
     if (!signal) return strategyApi.skip(`RANGE_RECLAIM_${result.reason}`);
     const side = c[signal.direction];
     if (!side.enable) return strategyApi.skip("RANGE_RECLAIM_SIDE_DISABLED");
